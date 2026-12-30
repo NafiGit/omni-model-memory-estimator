@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Omni Model Memory Estimator</title>
+<style>
+  :root { --bg:#0e0c08; --card:#181510; --line:#3a321f; --gold:#d9b154; --text:#ece4d0; --dim:#a89e86; --ok:#8fd07a; --bad:#ee7b65; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px 16px; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,sans-serif; color-scheme:dark; }
+  main { max-width:560px; margin:auto; }
+  h1 { color:var(--gold); font-size:1.5rem; margin:0 0 4px; }
+  p { color:var(--dim); margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }
+  label { display:block; color:var(--gold); margin:12px 0 4px; }
+  label:first-child { margin-top:0; }
+  select, input[type=number] { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; }
+  select { width:100%; }
+  .row { display:flex; gap:12px; align-items:center; }
+  input[type=range] { flex:1; min-width:0; accent-color:var(--gold); }
+  .row input[type=number] { width:100px; }
+  #verdict { font-size:2.4rem; font-weight:700; text-align:center; color:var(--dim); }
+  #verdict.fit { color:var(--ok); }
+  #verdict.nofit { color:var(--bad); }
+  dl { display:grid; grid-template-columns:1fr auto; gap:6px; margin:12px 0 0; }
+  dt { color:var(--dim); } dd { margin:0; text-align:right; }
+  small { color:var(--dim); display:block; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Omni Model Memory Estimator</h1>
+  <p>Download size is not memory use. Add the extra modality files and runtime overhead.</p>
+
+  <div class="card">
+    <label for="variant">Model</label>
+    <select id="variant">
+      <option value="bf16">MiniCPM-o 5.5 bf16</option>
+      <option value="gptq">MiniCPM-o 5.5 GPTQ</option>
+      <option value="awq">MiniCPM-o 5.5 AWQ</option>
+      <option value="gguf-q4" selected>MiniCPM-o 5.5 GGUF Q4</option>
+      <option value="gguf-q8">MiniCPM-o 5.5 GGUF Q8</option>
+      <option value="custom">Custom weight size</option>
+    </select>
+    <div id="customBox" hidden>
+      <label for="weights">Weights (GB), including all modality files</label>
+      <input type="number" id="weights" value="8" min="0" step="0.01">
+    </div>
+
+    <label for="memory">GPU VRAM / RAM (GB)</label>
+    <div class="row">
+      <input type="range" id="memoryRange" min="4" max="192" step="1" value="32" aria-label="Memory slider">
+      <input type="number" id="memory" value="32" min="0" step="any">
+    </div>
+
+    <label for="overhead">Runtime overhead (%)</label>
+    <div class="row">
+      <input type="range" id="overheadRange" min="0" max="100" step="1" value="20" aria-label="Overhead slider">
+      <input type="number" id="overhead" value="20" min="0" step="any">
+    </div>
+
+    <label for="extra">Extra memory (GB), e.g. live video context</label>
+    <div class="row">
+      <input type="range" id="extraRange" min="0" max="64" step="0.5" value="0" aria-label="Extra memory slider">
+      <input type="number" id="extra" value="0" min="0" step="any">
+    </div>
+  </div>
+
+  <div class="card" aria-live="polite">
+    <div id="verdict">—</div>
+    <dl>
+      <dt>Weights</dt><dd id="outWeights">—</dd>
+      <dt>Estimated total</dt><dd id="outTotal">—</dd>
+      <dt>Headroom</dt><dd id="outHeadroom">—</dd>
+    </dl>
+  </div>
+
+  <small>The overhead is an estimate, not a guarantee. Live video context adds memory on top: budget for it in the extra field. Preset file sizes: OpenBMB release reporting, Dec 29 2026.</small>
+</main>
+<script>
+// Must match estimator.py (test_estimator.py checks this).
+const PRESETS = {
+  "bf16": [71.9, 0],
+  "gptq": [24.14, 0],
+  "awq": [24.14, 0],
+  "gguf-q4": [21.17, 3.50],
+  "gguf-q8": [36.9, 3.50]
+};
+
+function estimate(mainGb, memoryGb, partsGb, overheadPercent, extraGb) {
+  const values = [mainGb, memoryGb, partsGb, overheadPercent, extraGb];
+  if (!values.every(v => Number.isFinite(v) && v >= 0) || mainGb === 0 || memoryGb === 0) return null;
+  const weights = mainGb + partsGb;
+  const total = weights * (1 + overheadPercent / 100) + extraGb;
+  const headroom = memoryGb - total;
+  return { weights, total, headroom, fits: headroom >= -1e-9 };
+}
+
+const $ = id => document.getElementById(id);
+const num = id => $(id).value.trim() === "" ? NaN : Number($(id).value);
+
+function update() {
+  const variant = $("variant").value;
+  const custom = variant === "custom";
+  $("customBox").hidden = !custom;
+  const [main, parts] = custom ? [num("weights"), 0] : PRESETS[variant];
+  const r = estimate(main, num("memory"), parts, num("overhead"), num("extra"));
+  const verdict = $("verdict");
+  verdict.textContent = r ? (r.fits ? "FIT" : "NO FIT") : "Check inputs";
+  verdict.className = r ? (r.fits ? "fit" : "nofit") : "";
+  $("outWeights").textContent = !r ? "—" : r.weights.toFixed(2) + " GB" +
+    (parts ? ` (${main.toFixed(2)} + ${parts.toFixed(2)} parts)` : "");
+  $("outTotal").textContent = r ? r.total.toFixed(2) + " GB" : "—";
+  $("outHeadroom").textContent = r ? r.headroom.toFixed(2) + " GB" : "—";
+}
+
+for (const id of ["memory", "overhead", "extra"]) {
+  $(id + "Range").addEventListener("input", () => { $(id).value = $(id + "Range").value; update(); });
+  $(id).addEventListener("input", () => { $(id + "Range").value = $(id).value; update(); });
+}
+$("variant").addEventListener("input", update);
+$("weights").addEventListener("input", update);
+update();
+</script>
+</body>
+</html>
